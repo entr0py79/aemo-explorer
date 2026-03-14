@@ -1,0 +1,6 @@
+aemo.db
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+CSVs/
