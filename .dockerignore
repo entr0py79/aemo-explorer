@@ -1,0 +1,8 @@
+aemo.db
+.venv/
+__pycache__/
+*.pyc
+.git/
+CSVs/
+run.bat
+run.sh
