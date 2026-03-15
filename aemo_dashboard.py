@@ -5,6 +5,7 @@ DuckDB + Streamlit interactive dashboard
 """
 
 import os
+import math
 import urllib.request
 import duckdb
 import streamlit as st
@@ -572,3 +573,157 @@ with tab_arb:
                 legend=dict(orientation="h", y=-0.2),
             )
             st.plotly_chart(fig_arb, use_container_width=True)
+
+    # ── Arbitrage Calculator ───────────────────────────────────────────────────
+    st.markdown("---")
+    st.subheader("Arbitrage Calculator")
+    st.caption(
+        "Ideal conditions: perfect foresight, one full charge/discharge cycle per day, "
+        "no round-trip efficiency losses. Results are an upper-bound estimate. "
+        "Prices used are wholesale RRP — actual retailer spreads will differ."
+    )
+
+    cc1, cc2, cc3 = st.columns(3)
+    with cc1:
+        grid_type = st.selectbox(
+            "Grid Connection",
+            ["Single Phase — 10 kW feed-in", "Three Phase — 30 kW feed-in"],
+            key="calc_grid",
+        )
+    with cc2:
+        inverter_kw = st.selectbox(
+            "Inverter Size (kW)",
+            [2.5, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 25.0, 30.0],
+            index=4,
+            key="calc_inverter",
+        )
+    with cc3:
+        battery_kwh = st.selectbox(
+            "Battery Size (kWh)",
+            [10.0, 13.5, 15.0, 20.0, 24.0, 30.0, 32.0],
+            index=1,
+            key="calc_battery",
+        )
+
+    calc_region = st.selectbox("Region", selected_regions, key="calc_region")
+
+    grid_limit        = 10.0 if "Single" in grid_type else 30.0
+    effective_power   = min(inverter_kw, grid_limit)          # kW
+    energy_per_iv     = effective_power * (5.0 / 60.0)        # kWh per 5-min slot
+    n_slots           = math.ceil(battery_kwh / energy_per_iv) # slots to fill/empty battery
+    charge_minutes    = n_slots * 5
+
+    # Derived info row
+    di1, di2, di3, di4 = st.columns(4)
+    di1.metric("Effective Export Power", f"{effective_power:.1f} kW")
+    di2.metric("Energy per 5-min slot",  f"{energy_per_iv:.2f} kWh")
+    di3.metric("Slots to charge/discharge", str(n_slots))
+    di4.metric("Charge / discharge time", f"{charge_minutes} min")
+
+    def load_calc(region: str, start, end, n: int, e: float) -> pd.DataFrame:
+        sql = f"""
+            WITH ranked AS (
+                SELECT
+                    ts::DATE AS day,
+                    rrp,
+                    ROW_NUMBER() OVER (PARTITION BY ts::DATE ORDER BY rrp ASC)  AS rn_asc,
+                    ROW_NUMBER() OVER (PARTITION BY ts::DATE ORDER BY rrp DESC) AS rn_desc
+                FROM nem
+                WHERE region = '{region}'
+                  AND ts >= '{start}' AND ts <= '{end}'
+            ),
+            daily AS (
+                SELECT
+                    day,
+                    SUM(CASE WHEN rn_asc  <= {n}
+                             THEN rrp * {e} / 1000.0 ELSE 0 END)               AS charge_cost,
+                    SUM(CASE WHEN rn_desc <= {n} AND rn_asc > {n}
+                             THEN rrp * {e} / 1000.0 ELSE 0 END)               AS discharge_rev
+                FROM ranked
+                GROUP BY day
+            )
+            SELECT
+                day,
+                ROUND(charge_cost,    4)                              AS charge_cost,
+                ROUND(discharge_rev,  4)                              AS discharge_rev,
+                ROUND(GREATEST(discharge_rev - charge_cost, 0), 4)   AS daily_profit,
+                date_trunc('month', day::TIMESTAMP)                   AS month
+            FROM daily
+            ORDER BY day
+        """
+        return con.execute(sql).df()
+
+    with st.spinner("Calculating…"):
+        df_calc = load_calc(calc_region, start_date, end_date, n_slots, energy_per_iv)
+
+    if not df_calc.empty:
+        total_profit    = df_calc.daily_profit.sum()
+        avg_daily       = df_calc.daily_profit.mean()
+        best_day_val    = df_calc.daily_profit.max()
+        best_day_date   = df_calc.loc[df_calc.daily_profit.idxmax(), "day"]
+        profitable_days = (df_calc.daily_profit > 0).sum()
+        total_days      = len(df_calc)
+
+        # Summary metrics
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Total Profit",        f"${total_profit:,.2f}")
+        m2.metric("Avg Daily Profit",    f"${avg_daily:.2f}")
+        m3.metric("Best Single Day",     f"${best_day_val:.2f}", str(best_day_date))
+        m4.metric("Profitable Days",     f"{profitable_days:,} / {total_days:,}")
+        m5.metric("Hit Rate",            f"{100*profitable_days/total_days:.1f}%")
+
+        # Monthly profit bar + cumulative line
+        df_monthly = (
+            df_calc.groupby("month")["daily_profit"]
+            .sum()
+            .reset_index()
+            .rename(columns={"daily_profit": "monthly_profit"})
+        )
+        df_monthly["cumulative"] = df_monthly.monthly_profit.cumsum()
+
+        fig_calc = go.Figure()
+        fig_calc.add_bar(
+            x=df_monthly.month,
+            y=df_monthly.monthly_profit,
+            name="Monthly profit",
+            marker_color="mediumseagreen",
+            hovertemplate="%{x|%b %Y}<br>$%{y:,.2f}<extra></extra>",
+        )
+        fig_calc.add_trace(go.Scatter(
+            x=df_monthly.month,
+            y=df_monthly.cumulative,
+            name="Cumulative profit",
+            mode="lines+markers",
+            yaxis="y2",
+            line=dict(color="gold", width=2),
+            hovertemplate="%{x|%b %Y}<br>Cumulative: $%{y:,.2f}<extra></extra>",
+        ))
+        fig_calc.update_layout(
+            yaxis=dict(title="Monthly profit ($)", side="left"),
+            yaxis2=dict(title="Cumulative profit ($)", side="right", overlaying="y"),
+            xaxis_title=None,
+            hovermode="x unified",
+            height=420,
+            margin=dict(t=20, b=20),
+            legend=dict(orientation="h", y=-0.15),
+        )
+        st.plotly_chart(fig_calc, use_container_width=True)
+
+        # Daily detail (expandable)
+        with st.expander("Daily breakdown"):
+            st.dataframe(
+                df_calc[["day", "charge_cost", "discharge_rev", "daily_profit"]]
+                .rename(columns={
+                    "day":           "Date",
+                    "charge_cost":   "Charge Cost ($)",
+                    "discharge_rev": "Discharge Revenue ($)",
+                    "daily_profit":  "Profit ($)",
+                })
+                .style.format({
+                    "Charge Cost ($)":         "${:.2f}",
+                    "Discharge Revenue ($)":   "${:.2f}",
+                    "Profit ($)":              "${:.2f}",
+                }),
+                use_container_width=True,
+                hide_index=True,
+            )
